@@ -19,8 +19,9 @@ import Foundation
 /// it open, the buds treat that host as a Galaxy device and wait for it to give
 /// up the audio itself, so a phone could only take the audio once the Mac's
 /// playback was paused by hand. Closing it, though, leaves the control channel
-/// dead, so the manager reopens that afterwards (`onSessionEnded`), the same
-/// sequence GalaxyBudsClient uses.
+/// dead, so the manager reopens that afterwards (`onFinished`), the same
+/// sequence GalaxyBudsClient uses. A failed or timed-out open does the same
+/// damage, so any run that got as far as creating a channel ends that way.
 ///
 /// Protocol facts (the property layout and the asVer gate) are from
 /// GalaxyBudsClient's MultipointPatcher, reimplemented here.
@@ -59,11 +60,13 @@ final class MultipointUnlocker: NSObject {
         return false
     }
 
-    /// Fired when the SMEP channel closes while the connection stays up. That
-    /// close leaves the control channel dead: every later write fails with
+    /// Fired once when a run ends on its own (not through `cancel`), with
+    /// `true` when it created a SMEP channel. Closing that channel, whether
+    /// after the write, on a failed or timed-out open, or by the buds, leaves
+    /// the control channel dead: every later write fails with
     /// kIOReturnUnderrun and nothing more arrives, though it still reports
-    /// open. The manager reopens it.
-    var onSessionEnded: (@MainActor () -> Void)?
+    /// open. The manager then reopens it.
+    var onFinished: (@MainActor (_ controlChannelNeedsReopen: Bool) -> Void)?
 
     /// Every SMEP frame carries msgId 0x01; the first payload byte says what it is.
     nonisolated private static let smepMessageId: UInt8 = 0x01
@@ -89,6 +92,9 @@ final class MultipointUnlocker: NSObject {
     private var receiveBuffer = Data()
     private var reportedAsVer: UInt8?
     private var task: Task<Void, Never>?
+    /// Whether the current run created a SMEP channel, even one that never
+    /// opened, so its end has to reopen the control channel.
+    private var channelCreated = false
     /// Bumped by every `apply` and `cancel`, so a run that was superseded stops
     /// at its next suspension point instead of touching the newer one's state.
     private var generation = 0
@@ -122,6 +128,7 @@ final class MultipointUnlocker: NSObject {
         generation &+= 1
         task?.cancel()
         task = nil
+        channelCreated = false
         closeChannel()
     }
 
@@ -141,6 +148,7 @@ final class MultipointUnlocker: NSObject {
         }
         guard opened, let channel else {
             lastResult = .failed
+            endSession()
             return
         }
 
@@ -198,7 +206,13 @@ final class MultipointUnlocker: NSObject {
     private func open(device: IOBluetoothDevice, channelId: BluetoothRFCOMMChannelID, run: Int) async -> Bool {
         var newChannel: IOBluetoothRFCOMMChannel?
         let result = device.openRFCOMMChannelAsync(&newChannel, withChannelID: channelId, delegate: self)
-        guard result == kIOReturnSuccess, let newChannel else { return false }
+        guard let newChannel else { return false }
+        channelCreated = true
+        guard result == kIOReturnSuccess else {
+            DiagnosticsLog.shared.log(String(format: "multipoint: open returned 0x%08x", UInt32(bitPattern: result)))
+            newChannel.close()
+            return false
+        }
         channel = newChannel
 
         let deadline = ContinuousClock.now + Self.openTimeout
@@ -226,11 +240,14 @@ final class MultipointUnlocker: NSObject {
         endSession()
     }
 
-    /// Closes the SMEP channel while the connection stays up and tells the
-    /// manager, which then has to reopen the control channel.
+    /// Ends the run: closes the SMEP channel while the connection stays up
+    /// and tells the manager whether it has to reopen the control channel.
     private func endSession() {
         closeChannel()
-        onSessionEnded?()
+        let needsReopen = channelCreated
+        channelCreated = false
+        task = nil
+        onFinished?(needsReopen)
     }
 
     /// Detaches the channel before closing it, so its close callback (and any
@@ -298,9 +315,11 @@ extension MultipointUnlocker: IOBluetoothRFCOMMChannelDelegate {
         let source = rfcommChannel.map(ObjectIdentifier.init)
         Task { @MainActor in
             guard let channel = self.channel, source == ObjectIdentifier(channel) else { return }
+            // Only a run holds a channel, and the run sees it gone (a failed
+            // open or write, or no reply) and ends the session itself, so the
+            // manager hears about it once.
             DiagnosticsLog.shared.log("multipoint: SMEP channel closed by the buds")
             self.channel = nil
-            self.onSessionEnded?()
         }
     }
 }

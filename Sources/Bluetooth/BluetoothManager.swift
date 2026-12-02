@@ -134,7 +134,9 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
         super.init()
         firmware.send = { [weak self] message in self?.sendMessage(message) }
         firmware.onFinished = { [weak self] _ in self?.handleFirmwareTransferEnded() }
-        multipoint.onSessionEnded = { [weak self] in self?.reopenControlChannel() }
+        multipoint.onFinished = { [weak self] needsReopen in
+            if needsReopen { self?.reopenControlChannel() }
+        }
     }
 
     /// The buds reboot into the new firmware on their own once the transfer
