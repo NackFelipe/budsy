@@ -1,6 +1,7 @@
 import Foundation
 @preconcurrency import IOBluetooth
 @preconcurrency import CoreBluetooth
+import CoreAudio
 import Combine
 
 @Observable
@@ -71,8 +72,23 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
     /// of the idle ones; Samsung hosts accept that and come back when needed,
     /// whereas reconnecting straight away pushes the other host off and the
     /// two trade the buds back and forth. So the poll stays off until macOS
-    /// connects the buds itself or the user asks for them back.
+    /// connects the buds itself or the user asks for them back. The Mac never
+    /// starts the connection on its own while this is set: the buds may be in
+    /// use on two other hosts, and taking them would push one of those off.
+    ///
+    /// A drop that isn't a put-away can also be the buds going out of range,
+    /// running flat or Bluetooth being toggled on the Mac. In all of those the
+    /// buds connect to the Mac again by themselves once they can, so watching
+    /// for that is enough. The connect notification doesn't fire dependably,
+    /// so the poll also watches the buds' audio output: it goes away with the
+    /// link, and coming back means macOS holds a link to the buds again.
     var yieldedToOtherDevice = false
+    /// The buds the Mac yielded, to spot their audio output coming back.
+    private var yieldedAddress: String?
+    private var yieldedName: String?
+    /// Set once the buds' audio output was seen gone after the yield; only
+    /// its return after that counts as the buds coming back.
+    private var yieldedAudioGone = false
     /// Set by "Connect on Mac" until that connection succeeds or gives up.
     private var reclaimRequested = false
     /// Set while the control channel is reopened after the SMEP session, so
@@ -534,7 +550,89 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
     private func yieldToOtherDevice() {
         DiagnosticsLog.shared.log("yield: buds switched to another device, auto-reconnect paused")
         yieldedToOtherDevice = true
+        yieldedAddress = connectedDevice?.addressString
+        yieldedName = connectedName
+        yieldedAudioGone = false
         onYieldedToOtherDevice?()
+    }
+
+    private func clearYield() {
+        yieldedToOtherDevice = false
+        yieldedAddress = nil
+        yieldedName = nil
+        yieldedAudioGone = false
+    }
+
+    /// Takes the buds back once macOS has a link to them again, seen as
+    /// their audio output returning. Nothing is taken from another host then:
+    /// the buds chose to connect to the Mac. See `yieldedToOtherDevice`.
+    private func checkForReturnAfterYield() {
+        guard bluetoothReady, !isConnecting, rfcommChannel == nil,
+              let address = yieldedAddress else { return }
+        guard Self.hasAudioOutput(address: address, name: yieldedName) else {
+            if !yieldedAudioGone {
+                DiagnosticsLog.shared.log("yield: buds' audio output gone")
+                yieldedAudioGone = true
+            }
+            return
+        }
+        guard yieldedAudioGone else { return }
+        if let last = lastAutoAttempt, Date().timeIntervalSince(last) < autoConnectCooldown { return }
+        lastAutoAttempt = Date()
+        reconnectAfterYield(address: address, name: yieldedName ?? "")
+    }
+
+    /// Whether the buds are among the Mac's audio devices, which they are
+    /// only while macOS holds a link to them. Bluetooth devices carry their
+    /// address in the device UID; the name is the fallback.
+    private nonisolated static func hasAudioOutput(address: String, name: String?) -> Bool {
+        func hex(_ string: String) -> String {
+            String(string.uppercased().filter(\.isHexDigit))
+        }
+        let wanted = hex(address)
+        guard !wanted.isEmpty else { return false }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var devices = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &size) == noErr else { return false }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &devices, 0, nil, &size, &ids) == noErr else { return false }
+
+        for id in ids {
+            var transportAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            var transport: UInt32 = 0
+            var transportSize = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(id, &transportAddress, 0, nil, &transportSize, &transport) == noErr,
+                  transport == kAudioDeviceTransportTypeBluetooth
+                    || transport == kAudioDeviceTransportTypeBluetoothLE
+            else { continue }
+            if let uid = stringProperty(kAudioDevicePropertyDeviceUID, of: id), hex(uid).contains(wanted) {
+                return true
+            }
+            if let name, stringProperty(kAudioObjectPropertyName, of: id) == name {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func stringProperty(
+        _ selector: AudioObjectPropertySelector, of id: AudioObjectID
+    ) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
     }
 
     /// The SMEP session closed and took the control channel's traffic with it
@@ -583,7 +681,7 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
     /// audio).
     func reclaimFromPhone() {
         handedOffToPhone = false
-        yieldedToOtherDevice = false
+        clearYield()
         reclaimRequested = true
         suppressAutoConnect = false
         lastAutoAttempt = nil
@@ -659,6 +757,7 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
     /// Galaxy Buds. More reliable than IOBluetooth connect notifications, which
     /// don't fire dependably on all macOS versions.
     func pollAutoConnect() {
+        if yieldedToOtherDevice { checkForReturnAfterYield() }
         guard autoConnectArmed, bluetoothReady, !isConnected,
               rfcommChannel == nil, !isConnecting, !suppressAutoConnect,
               !handedOffToPhone, !yieldedToOtherDevice else {
@@ -991,7 +1090,7 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
         silentConnect = false
         preferFreshSDP = false
         isConnected = true
-        yieldedToOtherDevice = false
+        clearYield()
         reclaimRequested = false
         isSettingUpMultipoint = false
         // A silent attempt no longer clears the error up front, so clear it here
