@@ -131,7 +131,7 @@ struct FirmwareUpdateView: View {
                 } else {
                     GlassActionButton(
                         title: "Install update", tint: tint,
-                        enabled: !(batteryTooLow || isDownloading || !bluetooth.isConnected)
+                        enabled: !(batteryTooLow || isDownloading || !canStartTransfer)
                     ) { confirming = release }
                 }
 
@@ -140,6 +140,12 @@ struct FirmwareUpdateView: View {
                 checkButton
             }
         }
+    }
+
+    /// The control channel is up and the multipoint setup, which closes and
+    /// reopens it shortly after every connect, is out of the way.
+    private var canStartTransfer: Bool {
+        bluetooth.isConnected && !bluetooth.isSettingUpMultipoint
     }
 
     private var checkButton: some View {
@@ -237,7 +243,7 @@ struct FirmwareUpdateView: View {
             do {
                 let data = try await FirmwareCatalog().download(release)
                 let binary = try FirmwareBinary(data: data, buildName: release.buildName)
-                guard bluetooth.isConnected else {
+                guard canStartTransfer else {
                     check = .failed(String(localized: "The earbuds disconnected."))
                     return
                 }

@@ -87,6 +87,10 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
     /// Between closing the control channel after the SMEP session and
     /// opening it again.
     private var controlReopenPending = false
+    /// From a connect until the SMEP write is done and the control channel is
+    /// back. That run closes the control channel, so a firmware transfer
+    /// mustn't start in the meantime.
+    private(set) var isSettingUpMultipoint = false
     /// When a bud last went into the case or had the lid close on it. With
     /// one bud worn and the other in the case, closing the lid drops the Mac's
     /// link for a moment though no other host took the buds, so a close this
@@ -135,7 +139,12 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
         firmware.send = { [weak self] message in self?.sendMessage(message) }
         firmware.onFinished = { [weak self] _ in self?.handleFirmwareTransferEnded() }
         multipoint.onFinished = { [weak self] needsReopen in
-            if needsReopen { self?.reopenControlChannel() }
+            guard let self else { return }
+            if needsReopen {
+                self.reopenControlChannel()
+            } else {
+                self.isSettingUpMultipoint = false
+            }
         }
     }
 
@@ -534,6 +543,11 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
     private func reopenControlChannel() {
         guard isConnected, let device = connectedDevice, let model = connectedModel else { return }
         DiagnosticsLog.shared.log("multipoint: reopening the control channel")
+        // The SMEP close already cut the control channel, so a transfer on it
+        // can't go on. The update button waits for `isSettingUpMultipoint`,
+        // so this shouldn't happen, but if it does, report the transfer as
+        // failed instead of letting it stall.
+        firmware.connectionLost()
         skipNextMultipoint = true
         reclaimRequested = true
         // Cleared before the close, like every teardown the app starts, so
@@ -979,6 +993,7 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
         isConnected = true
         yieldedToOtherDevice = false
         reclaimRequested = false
+        isSettingUpMultipoint = false
         // A silent attempt no longer clears the error up front, so clear it here
         // once one actually succeeds.
         connectionError = nil
@@ -1010,6 +1025,7 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
                   let device = connectedDevice,
                   let controlChannelId = rfcommChannel?.getID() {
             multipoint.apply(to: device, controlChannelId: controlChannelId)
+            isSettingUpMultipoint = multipoint.lastResult == .inProgress
         }
         if autoConnectShouldNotify {
             autoConnectShouldNotify = false
